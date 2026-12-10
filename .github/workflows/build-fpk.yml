@@ -1,0 +1,248 @@
+name: Build DS-Bot fnOS FPK
+
+on:
+  workflow_dispatch:
+    inputs:
+      dsh_version:
+        description: "@deepseek-ai/dsh npm version"
+        required: false
+        default: "0.2.2-rc.5"
+      node_version:
+        description: "Bundled Node.js version"
+        required: false
+        default: "24.13.0"
+      fnpack_version:
+        description: "fnpack CLI version"
+        required: false
+        default: "1.2.1"
+  push:
+    branches:
+      - main
+      - master
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - fnos_arch: x86
+            node_arch: x64
+          - fnos_arch: arm
+            node_arch: arm64
+
+    steps:
+      - name: Generate fnOS FPK project files
+        run: |
+          python3 - << 'PY'
+          import json, os, textwrap
+          from pathlib import Path
+          from PIL import Image, ImageDraw
+
+          base = Path("ds-bot-fnos")
+          def w(rel, txt, exe=False):
+              p = base / rel
+              p.parent.mkdir(parents=True, exist_ok=True)
+              p.write_text(textwrap.dedent(txt).lstrip("\n"), encoding="utf-8", newline="\n")
+              if exe:
+                  os.chmod(p, 0o755)
+
+          w("manifest", '''
+          appname=ds-bot
+          version=0.2.2
+          display_name=DS-Bot (DeepSeek Harness)
+          desc=基于 DeepSeek Harness 的多智能体协作团队应用（内置 Node.js 24 与 ds-bot 插件）。
+          source=thirdparty
+          platform=${{ matrix.fnos_arch }}
+          maintainer=Community
+          maintainer_url=https://github.com/Fei-Craft/DS-Bot
+          ctl_stop=true
+          desktop_uidir=ui
+          desktop_applaunchname=ds-bot.main
+          service_port=13080
+          checkport=true
+          disable_authorization_path=false
+          ''')
+
+          w("config/privilege", json.dumps({"defaults": {"run-as": "package"}}, indent=2) + "\n")
+          w("config/resource", "{}\n")
+          w("app/ui/config", json.dumps({
+              ".url": {
+                  "ds-bot.main": {
+                      "title": "DS-Bot",
+                      "icon": "images/icon_{0}.png",
+                      "type": "url",
+                      "protocol": "http",
+                      "port": "${wizard_port}",
+                      "url": "/",
+                      "allUsers": False,
+                      "control": {"accessPerm": "readonly"}
+                  }
+              }
+          }, indent=2) + "\n")
+
+          wiz = [{
+              "stepTitle": "基础配置",
+              "items": [
+                  {"type": "tips", "helpText": "DS-Bot 基于 DeepSeek Harness (dsh) 运行。若需通过 FN Connect 或自定义域名访问，请在下方填写信任域名。"},
+                  {"type": "text", "field": "wizard_port", "label": "Web 服务端口", "initValue": "13080", "rules": [{"required": True, "message": "请输入服务端口号"}, {"pattern": "^[0-9]+$", "message": "端口必须为数字"}]},
+                  {"type": "password", "field": "wizard_api_key", "label": "DeepSeek API Key（可选）", "rules": []},
+                  {"type": "text", "field": "wizard_trusted_host", "label": "额外信任域名（如 xxx.fnos.net，逗号分隔）", "initValue": "", "rules": []}
+              ]
+          }]
+          w("wizard/install", json.dumps(wiz, indent=2, ensure_ascii=False) + "\n")
+          w("wizard/config", json.dumps(wiz, indent=2, ensure_ascii=False) + "\n")
+          w("wizard/uninstall", json.dumps([{
+              "stepTitle": "卸载选项",
+              "items": [{"type": "radio", "field": "wizard_delete_data", "label": "应用数据", "initValue": "keep", "options": [{"label": "保留 Bot 团队、会话与密钥（推荐）", "value": "keep"}, {"label": "彻底清除所有数据（不可恢复）", "value": "delete"}]}]
+          }], indent=2, ensure_ascii=False) + "\n")
+
+          env_cb = '''
+          #!/bin/bash
+          set -euo pipefail
+          ENV_FILE="${TRIM_PKGETC}/ds-bot.env"
+          PORT="${wizard_port:-13080}"
+          API_KEY="${wizard_api_key:-}"
+          TRUSTED="${wizard_trusted_host:-}"
+          if ! [[ "$PORT" =~ ^[0-9]+$ ]] || [ "$PORT" -lt 1 ] || [ "$PORT" -gt 65535 ]; then
+            echo "Invalid port: $PORT" > "$TRIM_TEMP_LOGFILE"; exit 1
+          fi
+          mkdir -p "$TRIM_PKGETC" "$TRIM_PKGVAR/dsh_home" "$TRIM_PKGHOME"
+          cat > "$ENV_FILE" <<EOF
+          DSBOT_PORT=${PORT}
+          DSBOT_TRUSTED_HOSTS=${TRUSTED}
+          EOF
+          chmod 600 "$ENV_FILE"
+          if [ -n "$API_KEY" ]; then
+            cat > "$TRIM_PKGVAR/dsh_home/.env" <<EOF
+          DEEPSEEK_API_KEY=${API_KEY}
+          EOF
+            chmod 600 "$TRIM_PKGVAR/dsh_home/.env"
+          fi
+          '''
+          w("cmd/install_callback", env_cb, True)
+          w("cmd/config_callback", env_cb, True)
+          for s in ["install_init", "upgrade_init", "upgrade_callback", "config_init", "uninstall_init"]:
+              w(f"cmd/{s}", "#!/bin/bash\nexit 0\n", True)
+          w("cmd/uninstall_callback", '''
+          #!/bin/bash
+          set -euo pipefail
+          if [ "${wizard_delete_data:-keep}" = "delete" ]; then
+            rm -rf "${TRIM_PKGETC:?}"/* "${TRIM_PKGVAR:?}"/* "${TRIM_PKGHOME:?}"/* || true
+          fi
+          ''', True)
+          w("cmd/main", '''
+          #!/bin/bash
+          set -euo pipefail
+          NODE_BIN="${TRIM_APPDEST}/node/bin/node"
+          DSH_BIN="${TRIM_APPDEST}/server/node_modules/.bin/dsh"
+          ENV_FILE="${TRIM_PKGETC}/ds-bot.env"
+          PID_FILE="${TRIM_PKGVAR}/ds-bot.pid"
+          LOG_FILE="${TRIM_PKGVAR}/ds-bot.log"
+          is_running() {
+            [ -f "$PID_FILE" ] && pid=$(cat "$PID_FILE" 2>/dev/null || true) && [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null
+          }
+          case "${1:-}" in
+            start)
+              is_running && exit 0
+              [ ! -x "$NODE_BIN" ] || [ ! -e "$DSH_BIN" ] && { echo "Missing Node.js or dsh runtime" > "$TRIM_TEMP_LOGFILE"; exit 1; }
+              [ -f "$ENV_FILE" ] && source "$ENV_FILE"
+              PORT="${DSBOT_PORT:-${TRIM_SERVICE_PORT:-13080}}"
+              BIND_IP=$(hostname -I 2>/dev/null | awk '{print $1}')
+              BIND_IP="${BIND_IP:-127.0.0.1}"
+              export PATH="${TRIM_APPDEST}/node/bin:${TRIM_APPDEST}/server/node_modules/.bin:$PATH"
+              export HOME="$TRIM_PKGHOME" DSH_HOME="$TRIM_PKGVAR/dsh_home"
+              mkdir -p "$DSH_HOME" "$TRIM_PKGHOME"
+              if [ -f "$DSH_HOME/.env" ]; then set -a; source "$DSH_HOME/.env"; set +a; fi
+              if [ ! -f "$DSH_HOME/.dsbot-initialized" ]; then
+                "$NODE_BIN" "$DSH_BIN" plugin --profile web add "${TRIM_APPDEST}/server/node_modules/ds-bot" >> "$LOG_FILE" 2>&1 || true
+                touch "$DSH_HOME/.dsbot-initialized"
+              fi
+              TRUSTED_ARGS=("--trusted-host" "${BIND_IP}:${PORT}" "--trusted-host" "localhost:${PORT}" "--trusted-host" "127.0.0.1:${PORT}")
+              if [ -n "${DSBOT_TRUSTED_HOSTS:-}" ]; then
+                IFS=',' read -ra HOSTS <<< "$DSBOT_TRUSTED_HOSTS"
+                for h in "${HOSTS[@]}"; do
+                  h_trimmed=$(echo "$h" | xargs)
+                  [ -n "$h_trimmed" ] && TRUSTED_ARGS+=("--trusted-host" "$h_trimmed")
+                done
+              fi
+              nohup "$NODE_BIN" "$DSH_BIN" web --host "$BIND_IP" --port "$PORT" --no-open "${TRUSTED_ARGS[@]}" >> "$LOG_FILE" 2>&1 &
+              echo $! > "$PID_FILE"
+              sleep 2
+              is_running && exit 0
+              echo "DS-Bot failed to start. Check $LOG_FILE" > "$TRIM_TEMP_LOGFILE"; exit 1 ;;
+            stop)
+              if is_running; then
+                pid=$(cat "$PID_FILE")
+                kill -TERM "$pid" 2>/dev/null || true
+                for _ in $(seq 1 10); do kill -0 "$pid" 2>/dev/null || break; sleep 1; done
+                kill -0 "$pid" 2>/dev/null && kill -KILL "$pid" 2>/dev/null || true
+              fi
+              rm -f "$PID_FILE"; exit 0 ;;
+            status)
+              is_running && exit 0 || exit 3 ;;
+            *) exit 1 ;;
+          esac
+          ''', True)
+
+          for rel, sz in [("ICON.PNG", 64), ("ICON_256.PNG", 256), ("app/ui/images/icon_64.png", 64), ("app/ui/images/icon_256.png", 256)]:
+              p = base / rel
+              p.parent.mkdir(parents=True, exist_ok=True)
+              img = Image.new("RGBA", (sz, sz), (17, 24, 39, 255))
+              d = ImageDraw.Draw(img)
+              pad = int(sz * 0.12)
+              d.rounded_rectangle([pad//2, pad//2, sz-pad//2, sz-pad//2], radius=int(sz*0.22), fill=(30,41,59,255), outline=(99,102,241,255), width=max(2, sz//32))
+              c, r = sz//2, int(sz*0.22)
+              d.ellipse([c-r, c-r, c+r, c+r], fill=(99,102,241,255))
+              img.save(p, "PNG")
+          PY
+
+      - name: Fetch DS-Bot official icon if present
+        run: |
+          git clone --depth 1 https://github.com/Fei-Craft/DS-Bot.git /tmp/dsbot-src
+          ICON_SRC=$(find /tmp/dsbot-src/app -maxdepth 4 -type f -iname "*icon*.png" | head -n 1 || true)
+          if [ -n "$ICON_SRC" ]; then
+            python3 - << PY
+          from PIL import Image
+          im = Image.open("$ICON_SRC").convert("RGBA")
+          im.resize((64, 64), Image.LANCZOS).save("ds-bot-fnos/ICON.PNG")
+          im.resize((256, 256), Image.LANCZOS).save("ds-bot-fnos/ICON_256.PNG")
+          im.resize((64, 64), Image.LANCZOS).save("ds-bot-fnos/app/ui/images/icon_64.png")
+          im.resize((256, 256), Image.LANCZOS).save("ds-bot-fnos/app/ui/images/icon_256.png")
+          PY
+          fi
+
+      - name: Download & bundle Node.js
+        env:
+          NODE_VER: ${{ github.event.inputs.node_version || '24.13.0' }}
+        run: |
+          mkdir -p ds-bot-fnos/app/node
+          curl -fsSL "https://nodejs.org/dist/v${NODE_VER}/node-v${NODE_VER}-linux-${{ matrix.node_arch }}.tar.xz" -o /tmp/node.tar.xz
+          tar -xJf /tmp/node.tar.xz -C ds-bot-fnos/app/node --strip-components=1
+          rm -f /tmp/node.tar.xz
+
+      - name: Install @deepseek-ai/dsh & ds-bot
+        env:
+          DSH_VER: ${{ github.event.inputs.dsh_version || '0.2.2-rc.5' }}
+        run: |
+          mkdir -p ds-bot-fnos/app/server
+          npm install --prefix ds-bot-fnos/app/server --omit=dev --no-audit --no-fund "@deepseek-ai/dsh@${DSH_VER}" ds-bot
+
+      - name: Download fnpack & build FPK
+        env:
+          FNPACK_VER: ${{ github.event.inputs.fnpack_version || '1.2.1' }}
+        run: |
+          curl -fsSL "https://static2.fnnas.com/fnpack/fnpack-${FNPACK_VER}-linux-amd64" -o /tmp/fnpack
+          chmod +x /tmp/fnpack
+          sudo mv /tmp/fnpack /usr/local/bin/fnpack
+          fnpack build --directory ds-bot-fnos
+          mkdir -p dist
+          mv ds-bot-fnos/*.fpk "dist/ds-bot-${{ matrix.fnos_arch }}.fpk" 2>/dev/null || mv *.fpk "dist/ds-bot-${{ matrix.fnos_arch }}.fpk"
+
+      - name: Upload FPK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ds-bot-fnos-${{ matrix.fnos_arch }}
+          path: dist/ds-bot-${{ matrix.fnos_arch }}.fpk
+          retention-days: 30
