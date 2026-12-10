@@ -195,12 +195,13 @@ jobs:
 
             const server = http.createServer((req, res) => forward(req, res, null));
             server.on('upgrade', (req, socket, head) => {
+              const CRLF = String.fromCharCode(13, 10);
               const upSock = net.connect(internalPort, '127.0.0.1', () => {
-                let raw = `${req.method} ${req.url} HTTP/${req.httpVersion}\r\n`;
+                let raw = `${req.method} ${req.url} HTTP/${req.httpVersion}${CRLF}`;
                 for (let i = 0; i < req.rawHeaders.length; i += 2) {
-                  raw += `${req.rawHeaders[i]}: ${req.rawHeaders[i + 1]}\r\n`;
+                  raw += `${req.rawHeaders[i]}: ${req.rawHeaders[i + 1]}${CRLF}`;
                 }
-                raw += '\r\n';
+                raw += CRLF;
                 upSock.write(raw);
                 if (head && head.length) upSock.write(head);
                 socket.pipe(upSock).pipe(socket);
