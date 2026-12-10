@@ -228,7 +228,7 @@ jobs:
           DSH_VER: ${{ github.event.inputs.dsh_version || '0.2.2-rc.5' }}
         run: |
           mkdir -p ds-bot-fnos/app/server
-          npm install --prefix ds-bot-fnos/app/server --omit=dev --no-audit --no-fund "@deepseek-ai/dsh@${DSH_VER}" ds-bot
+          npm install --legacy-peer-deps --prefix ds-bot-fnos/app/server --omit=dev --no-audit --no-fund "@deepseek-ai/dsh@${DSH_VER}" ds-bot
 
       - name: Download fnpack & build FPK
         env:
