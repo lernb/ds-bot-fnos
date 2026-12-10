@@ -51,7 +51,7 @@ jobs:
 
           w("manifest", '''
           appname=ds-bot
-          version=0.2.3
+          version=0.2.4
           display_name=DS-Bot (DeepSeek Harness)
           desc=基于 DeepSeek Harness 的多智能体协作团队应用（内置 Node.js 24 与 ds-bot 插件）。
           source=thirdparty
@@ -151,6 +151,7 @@ jobs:
           set -euo pipefail
           NODE_BIN="${TRIM_APPDEST}/node/bin/node"
           DSH_PKG_DIR="${TRIM_APPDEST}/server/node_modules/@deepseek-ai/dsh"
+          DSBOT_PKG_DIR="${TRIM_APPDEST}/dsbot/node_modules/ds-bot"
           ENV_FILE="${TRIM_PKGETC}/ds-bot.env"
           PID_FILE="${TRIM_PKGVAR}/ds-bot.pid"
           LOG_FILE="${TRIM_PKGVAR}/ds-bot.log"
@@ -170,8 +171,8 @@ jobs:
               mkdir -p "$DSH_HOME" "$TRIM_PKGHOME"
               DSH_ENTRY=$("$NODE_BIN" -e "const p=require('${DSH_PKG_DIR}/package.json'); const b=typeof p.bin==='string'?p.bin:(p.bin&&p.bin.dsh)||'lib/bin.js'; console.log('${DSH_PKG_DIR}/'+b)")
               if [ -f "$DSH_HOME/.env" ]; then set -a; source "$DSH_HOME/.env"; set +a; fi
-              if [ ! -f "$DSH_HOME/.dsbot-initialized" ]; then
-                "$NODE_BIN" "$DSH_ENTRY" plugin --profile web add "${TRIM_APPDEST}/server/node_modules/ds-bot" >> "$LOG_FILE" 2>&1 || true
+              if [ ! -f "$DSH_HOME/.dsbot-initialized" ] && [ -d "$DSBOT_PKG_DIR" ]; then
+                "$NODE_BIN" "$DSH_ENTRY" plugin --profile web add "$DSBOT_PKG_DIR" >> "$LOG_FILE" 2>&1 || true
                 touch "$DSH_HOME/.dsbot-initialized"
               fi
               TRUSTED_ARGS=("--trusted-host" "${BIND_IP}:${PORT}" "--trusted-host" "localhost:${PORT}" "--trusted-host" "127.0.0.1:${PORT}")
@@ -184,8 +185,10 @@ jobs:
               fi
               nohup "$NODE_BIN" "$DSH_ENTRY" web --host "$BIND_IP" --port "$PORT" --no-open "${TRUSTED_ARGS[@]}" >> "$LOG_FILE" 2>&1 &
               echo $! > "$PID_FILE"
-              sleep 2
-              is_running && exit 0
+              for _ in $(seq 1 5); do
+                sleep 1
+                is_running && exit 0
+              done
               echo "DS-Bot failed to start. Check $LOG_FILE" > "$TRIM_TEMP_LOGFILE"; exit 1 ;;
             stop)
               if is_running; then
@@ -237,12 +240,16 @@ jobs:
           tar -xJf /tmp/node.tar.xz -C ds-bot-fnos/app/node --strip-components=1
           rm -f /tmp/node.tar.xz
 
-      - name: Install @deepseek-ai/dsh & ds-bot
+      - name: Install @deepseek-ai/dsh & ds-bot separately
         env:
           DSH_VER: ${{ github.event.inputs.dsh_version || '0.2.2-rc.5' }}
         run: |
-          mkdir -p ds-bot-fnos/app/server
-          npm install --legacy-peer-deps --prefix ds-bot-fnos/app/server --omit=dev --no-audit --no-fund "@deepseek-ai/dsh@${DSH_VER}" ds-bot
+          mkdir -p ds-bot-fnos/app/server ds-bot-fnos/app/dsbot
+          npm install --prefix ds-bot-fnos/app/server --omit=dev --no-audit --no-fund "@deepseek-ai/dsh@${DSH_VER}"
+          npm install --legacy-peer-deps --prefix ds-bot-fnos/app/dsbot --omit=dev --no-audit --no-fund ds-bot
+          if [ "${{ matrix.fnos_arch }}" = "x86" ]; then
+            ds-bot-fnos/app/node/bin/node ds-bot-fnos/app/server/node_modules/@deepseek-ai/dsh/lib/bin.js --help >/dev/null
+          fi
 
       - name: Clean symlinks, download fnpack & build FPK
         env:
