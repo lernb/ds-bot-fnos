@@ -51,7 +51,7 @@ jobs:
 
           w("manifest", '''
           appname=ds-bot
-          version=0.2.4
+          version=0.2.5
           display_name=DS-Bot (DeepSeek Harness)
           desc=基于 DeepSeek Harness 的多智能体协作团队应用（内置 Node.js 24 与 ds-bot 插件）。
           source=thirdparty
@@ -112,6 +112,118 @@ jobs:
               "items": [{"type": "radio", "field": "wizard_delete_data", "label": "应用数据", "initValue": "keep", "options": [{"label": "保留 Bot 团队、会话与密钥（推荐）", "value": "keep"}, {"label": "彻底清除所有数据（不可恢复）", "value": "delete"}]}]
           }], indent=2, ensure_ascii=False) + "\n")
 
+          w("app/proxy.js", '''
+          'use strict';
+          const http = require('node:http');
+          const net = require('node:net');
+          const { spawn } = require('node:child_process');
+
+          const listenPort = parseInt(process.env.DSBOT_LISTEN_PORT || '13080', 10);
+          const nodeBin = process.env.DSBOT_NODE_BIN;
+          const dshEntry = process.env.DSBOT_DSH_ENTRY;
+          const trustedHosts = JSON.parse(process.env.DSBOT_TRUSTED_JSON || '[]');
+
+          function getFreePort() {
+            return new Promise((resolve, reject) => {
+              const s = net.createServer();
+              s.unref();
+              s.on('error', reject);
+              s.listen(0, '127.0.0.1', () => {
+                const { port } = s.address();
+                s.close(() => resolve(port));
+              });
+            });
+          }
+
+          (async () => {
+            const internalPort = await getFreePort();
+            const args = [dshEntry, 'web', '--host', '127.0.0.1', '--port', String(internalPort), '--no-open'];
+            for (const h of trustedHosts) {
+              args.push('--trusted-host', h);
+            }
+
+            let launchToken = null;
+            const child = spawn(nodeBin, args, {
+              env: process.env,
+              stdio: ['ignore', 'pipe', 'pipe'],
+            });
+
+            const scanLine = (chunk, out) => {
+              out.write(chunk);
+              if (!launchToken) {
+                const m = chunk.toString('utf8').match(/[?&]token=([A-Za-z0-9_-]+)/);
+                if (m) launchToken = m[1];
+              }
+            };
+            child.stdout.on('data', (c) => scanLine(c, process.stdout));
+            child.stderr.on('data', (c) => scanLine(c, process.stderr));
+            child.on('exit', (code, sig) => {
+              process.exit(code !== null ? code : sig ? 1 : 0);
+            });
+
+            const forward = (req, res, overrideUrl) => {
+              const opts = {
+                hostname: '127.0.0.1',
+                port: internalPort,
+                path: overrideUrl || req.url,
+                method: req.method,
+                headers: req.headers,
+              };
+              const up = http.request(opts, (upRes) => {
+                const parsed = new URL(req.url, 'http://localhost');
+                if (
+                  upRes.statusCode === 401 &&
+                  req.method === 'GET' &&
+                  (parsed.pathname === '/' || parsed.pathname === '/index.html') &&
+                  !overrideUrl &&
+                  launchToken
+                ) {
+                  upRes.resume();
+                  parsed.searchParams.set('token', launchToken);
+                  forward(req, res, parsed.pathname + parsed.search);
+                  return;
+                }
+                res.writeHead(upRes.statusCode || 502, upRes.headers);
+                upRes.pipe(res);
+              });
+              up.on('error', (err) => {
+                if (!res.headersSent) res.writeHead(502, { 'Content-Type': 'text/plain' });
+                res.end('Upstream unavailable: ' + err.message);
+              });
+              req.pipe(up);
+            };
+
+            const server = http.createServer((req, res) => forward(req, res, null));
+            server.on('upgrade', (req, socket, head) => {
+              const upSock = net.connect(internalPort, '127.0.0.1', () => {
+                let raw = `${req.method} ${req.url} HTTP/${req.httpVersion}\r\n`;
+                for (let i = 0; i < req.rawHeaders.length; i += 2) {
+                  raw += `${req.rawHeaders[i]}: ${req.rawHeaders[i + 1]}\r\n`;
+                }
+                raw += '\r\n';
+                upSock.write(raw);
+                if (head && head.length) upSock.write(head);
+                socket.pipe(upSock).pipe(socket);
+              });
+              upSock.on('error', () => socket.destroy());
+              socket.on('error', () => upSock.destroy());
+            });
+
+            server.listen(listenPort, '0.0.0.0');
+
+            const shutdown = () => {
+              try { server.close(); } catch {}
+              try { child.kill('SIGTERM'); } catch {}
+              setTimeout(() => { try { child.kill('SIGKILL'); } catch {}; process.exit(0); }, 8000).unref();
+            };
+            process.on('SIGTERM', shutdown);
+            process.on('SIGINT', shutdown);
+          })().catch((err) => {
+            console.error(err);
+            process.exit(1);
+          });
+          ''', False)
+
           env_cb = '''
           #!/bin/bash
           set -euo pipefail
@@ -150,6 +262,7 @@ jobs:
           #!/bin/bash
           set -euo pipefail
           NODE_BIN="${TRIM_APPDEST}/node/bin/node"
+          PROXY_JS="${TRIM_APPDEST}/proxy.js"
           DSH_PKG_DIR="${TRIM_APPDEST}/server/node_modules/@deepseek-ai/dsh"
           DSBOT_PKG_DIR="${TRIM_APPDEST}/dsbot/node_modules/ds-bot"
           ENV_FILE="${TRIM_PKGETC}/ds-bot.env"
@@ -161,11 +274,9 @@ jobs:
           case "${1:-}" in
             start)
               is_running && exit 0
-              [ ! -x "$NODE_BIN" ] || [ ! -d "$DSH_PKG_DIR" ] && { echo "Missing Node.js or dsh runtime" > "$TRIM_TEMP_LOGFILE"; exit 1; }
+              [ ! -x "$NODE_BIN" ] || [ ! -d "$DSH_PKG_DIR" ] || [ ! -f "$PROXY_JS" ] && { echo "Missing Node.js, proxy.js or dsh runtime" > "$TRIM_TEMP_LOGFILE"; exit 1; }
               [ -f "$ENV_FILE" ] && source "$ENV_FILE"
               PORT="${DSBOT_PORT:-${TRIM_SERVICE_PORT:-13080}}"
-              BIND_IP=$(hostname -I 2>/dev/null | awk '{print $1}')
-              BIND_IP="${BIND_IP:-127.0.0.1}"
               export PATH="${TRIM_APPDEST}/node/bin:$PATH"
               export HOME="$TRIM_PKGHOME" DSH_HOME="$TRIM_PKGVAR/dsh_home"
               mkdir -p "$DSH_HOME" "$TRIM_PKGHOME"
@@ -175,15 +286,18 @@ jobs:
                 "$NODE_BIN" "$DSH_ENTRY" plugin --profile web add "$DSBOT_PKG_DIR" >> "$LOG_FILE" 2>&1 || true
                 touch "$DSH_HOME/.dsbot-initialized"
               fi
-              TRUSTED_ARGS=("--trusted-host" "${BIND_IP}:${PORT}" "--trusted-host" "localhost:${PORT}" "--trusted-host" "127.0.0.1:${PORT}")
+              TRUSTED_HOSTS="localhost:${PORT},127.0.0.1:${PORT}"
+              for ip in $(hostname -I 2>/dev/null || true); do
+                TRUSTED_HOSTS="${TRUSTED_HOSTS},${ip}:${PORT}"
+              done
               if [ -n "${DSBOT_TRUSTED_HOSTS:-}" ]; then
-                IFS=',' read -ra HOSTS <<< "$DSBOT_TRUSTED_HOSTS"
-                for h in "${HOSTS[@]}"; do
-                  h_trimmed=$(echo "$h" | xargs)
-                  [ -n "$h_trimmed" ] && TRUSTED_ARGS+=("--trusted-host" "$h_trimmed")
-                done
+                TRUSTED_HOSTS="${TRUSTED_HOSTS},${DSBOT_TRUSTED_HOSTS}"
               fi
-              nohup "$NODE_BIN" "$DSH_ENTRY" web --host "$BIND_IP" --port "$PORT" --no-open "${TRUSTED_ARGS[@]}" >> "$LOG_FILE" 2>&1 &
+              export DSBOT_LISTEN_PORT="$PORT"
+              export DSBOT_NODE_BIN="$NODE_BIN"
+              export DSBOT_DSH_ENTRY="$DSH_ENTRY"
+              export DSBOT_TRUSTED_JSON=$("$NODE_BIN" -e "console.log(JSON.stringify(process.argv[1].split(',').map(s=>s.trim()).filter(Boolean)))" "$TRUSTED_HOSTS")
+              nohup "$NODE_BIN" "$PROXY_JS" >> "$LOG_FILE" 2>&1 &
               echo $! > "$PID_FILE"
               for _ in $(seq 1 5); do
                 sleep 1
@@ -249,6 +363,7 @@ jobs:
           npm install --legacy-peer-deps --prefix ds-bot-fnos/app/dsbot --omit=dev --no-audit --no-fund ds-bot
           if [ "${{ matrix.fnos_arch }}" = "x86" ]; then
             ds-bot-fnos/app/node/bin/node ds-bot-fnos/app/server/node_modules/@deepseek-ai/dsh/lib/bin.js --help >/dev/null
+            ds-bot-fnos/app/node/bin/node --check ds-bot-fnos/app/proxy.js
           fi
 
       - name: Clean symlinks, download fnpack & build FPK
