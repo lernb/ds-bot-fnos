@@ -51,7 +51,7 @@ jobs:
 
           w("manifest", '''
           appname=ds-bot
-          version=0.2.2
+          version=0.2.3
           display_name=DS-Bot (DeepSeek Harness)
           desc=基于 DeepSeek Harness 的多智能体协作团队应用（内置 Node.js 24 与 ds-bot 插件）。
           source=thirdparty
@@ -66,8 +66,21 @@ jobs:
           disable_authorization_path=false
           ''')
 
-          w("config/privilege", json.dumps({"defaults": {"run-as": "package"}}, indent=2) + "\n")
-          w("config/resource", "{}\n")
+          w("config/privilege", json.dumps({
+              "defaults": {"run-as": "package"},
+              "username": "dsbot",
+              "groupname": "dsbot"
+          }, indent=2) + "\n")
+
+          w("config/resource", json.dumps({
+              "data-share": {
+                  "shares": [
+                      {"name": "dsbot"},
+                      {"name": "dsbot/data"}
+                  ]
+              }
+          }, indent=2) + "\n")
+
           w("app/ui/config", json.dumps({
               ".url": {
                   "ds-bot.main": {
@@ -137,7 +150,7 @@ jobs:
           #!/bin/bash
           set -euo pipefail
           NODE_BIN="${TRIM_APPDEST}/node/bin/node"
-          DSH_BIN="${TRIM_APPDEST}/server/node_modules/.bin/dsh"
+          DSH_PKG_DIR="${TRIM_APPDEST}/server/node_modules/@deepseek-ai/dsh"
           ENV_FILE="${TRIM_PKGETC}/ds-bot.env"
           PID_FILE="${TRIM_PKGVAR}/ds-bot.pid"
           LOG_FILE="${TRIM_PKGVAR}/ds-bot.log"
@@ -147,17 +160,18 @@ jobs:
           case "${1:-}" in
             start)
               is_running && exit 0
-              [ ! -x "$NODE_BIN" ] || [ ! -e "$DSH_BIN" ] && { echo "Missing Node.js or dsh runtime" > "$TRIM_TEMP_LOGFILE"; exit 1; }
+              [ ! -x "$NODE_BIN" ] || [ ! -d "$DSH_PKG_DIR" ] && { echo "Missing Node.js or dsh runtime" > "$TRIM_TEMP_LOGFILE"; exit 1; }
               [ -f "$ENV_FILE" ] && source "$ENV_FILE"
               PORT="${DSBOT_PORT:-${TRIM_SERVICE_PORT:-13080}}"
               BIND_IP=$(hostname -I 2>/dev/null | awk '{print $1}')
               BIND_IP="${BIND_IP:-127.0.0.1}"
-              export PATH="${TRIM_APPDEST}/node/bin:${TRIM_APPDEST}/server/node_modules/.bin:$PATH"
+              export PATH="${TRIM_APPDEST}/node/bin:$PATH"
               export HOME="$TRIM_PKGHOME" DSH_HOME="$TRIM_PKGVAR/dsh_home"
               mkdir -p "$DSH_HOME" "$TRIM_PKGHOME"
+              DSH_ENTRY=$("$NODE_BIN" -e "const p=require('${DSH_PKG_DIR}/package.json'); const b=typeof p.bin==='string'?p.bin:(p.bin&&p.bin.dsh)||'lib/bin.js'; console.log('${DSH_PKG_DIR}/'+b)")
               if [ -f "$DSH_HOME/.env" ]; then set -a; source "$DSH_HOME/.env"; set +a; fi
               if [ ! -f "$DSH_HOME/.dsbot-initialized" ]; then
-                "$NODE_BIN" "$DSH_BIN" plugin --profile web add "${TRIM_APPDEST}/server/node_modules/ds-bot" >> "$LOG_FILE" 2>&1 || true
+                "$NODE_BIN" "$DSH_ENTRY" plugin --profile web add "${TRIM_APPDEST}/server/node_modules/ds-bot" >> "$LOG_FILE" 2>&1 || true
                 touch "$DSH_HOME/.dsbot-initialized"
               fi
               TRUSTED_ARGS=("--trusted-host" "${BIND_IP}:${PORT}" "--trusted-host" "localhost:${PORT}" "--trusted-host" "127.0.0.1:${PORT}")
@@ -168,7 +182,7 @@ jobs:
                   [ -n "$h_trimmed" ] && TRUSTED_ARGS+=("--trusted-host" "$h_trimmed")
                 done
               fi
-              nohup "$NODE_BIN" "$DSH_BIN" web --host "$BIND_IP" --port "$PORT" --no-open "${TRUSTED_ARGS[@]}" >> "$LOG_FILE" 2>&1 &
+              nohup "$NODE_BIN" "$DSH_ENTRY" web --host "$BIND_IP" --port "$PORT" --no-open "${TRUSTED_ARGS[@]}" >> "$LOG_FILE" 2>&1 &
               echo $! > "$PID_FILE"
               sleep 2
               is_running && exit 0
@@ -230,10 +244,12 @@ jobs:
           mkdir -p ds-bot-fnos/app/server
           npm install --legacy-peer-deps --prefix ds-bot-fnos/app/server --omit=dev --no-audit --no-fund "@deepseek-ai/dsh@${DSH_VER}" ds-bot
 
-      - name: Download fnpack & build FPK
+      - name: Clean symlinks, download fnpack & build FPK
         env:
           FNPACK_VER: ${{ github.event.inputs.fnpack_version || '1.2.1' }}
         run: |
+          find ds-bot-fnos -type l -delete
+          chmod -R a+rX ds-bot-fnos
           curl -fsSL "https://static2.fnnas.com/fnpack/fnpack-${FNPACK_VER}-linux-amd64" -o /tmp/fnpack
           chmod +x /tmp/fnpack
           sudo mv /tmp/fnpack /usr/local/bin/fnpack
